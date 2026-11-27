@@ -1,0 +1,212 @@
+diff --git a/apps/desktop/scripts/desktop-build-paths.mjs b/apps/desktop/scripts/desktop-build-paths.mjs
+index edfd9cdf78..0e06bd9ea9 100644
+--- a/apps/desktop/scripts/desktop-build-paths.mjs
++++ b/apps/desktop/scripts/desktop-build-paths.mjs
+@@ -4,7 +4,9 @@ import { isAbsolute, join, resolve } from 'node:path'
+ 
+ const APP_ROOT = resolve(import.meta.dirname, '..')
+ const BUILD_ROOT = join(APP_ROOT, '.desktop-build')
+-const SUPPORTED_TARGETS = new Set(['mac-arm64', 'mac-x64', 'win-x64'])
++// Local fork: linux-x64 is accepted so the unpackaged development launcher and the
++// AppImage target can run on Linux. Upstream still publishes macOS and Windows only.
++const SUPPORTED_TARGETS = new Set(['mac-arm64', 'mac-x64', 'win-x64', 'linux-x64'])
+ 
+ /**
+  * Resolve the fixed build target selected by a packaging environment.
+@@ -79,6 +81,7 @@ export function desktopTargetPlatform(target) {
+     'mac-arm64': { platform: 'darwin', arch: 'arm64' },
+     'mac-x64': { platform: 'darwin', arch: 'x64' },
+     'win-x64': { platform: 'win32', arch: 'x64' },
++    'linux-x64': { platform: 'linux', arch: 'x64' },
+   })
+   return targets[target]
+ }
+diff --git a/apps/desktop/scripts/dev.ts b/apps/desktop/scripts/dev.ts
+index 37515c20b0..4910274048 100644
+--- a/apps/desktop/scripts/dev.ts
++++ b/apps/desktop/scripts/dev.ts
+@@ -120,7 +120,7 @@ async function main(): Promise<void> {
+     release,
+     target: resolveDesktopBuildTarget(),
+   })
+-  await preparePrimaryRuntime()
++  await preparePrimaryRuntime({ reuse: true })
+   await launchElectron()
+ }
+ 
+diff --git a/apps/desktop/scripts/prepare-primary-runtime.ts b/apps/desktop/scripts/prepare-primary-runtime.ts
+index 44484baefc..c2b77d75f2 100644
+--- a/apps/desktop/scripts/prepare-primary-runtime.ts
++++ b/apps/desktop/scripts/prepare-primary-runtime.ts
+@@ -1,21 +1,52 @@
+ /** Desktop resource locations and signing-aware verification for the shared runtime builder. */
+ 
+-import { readFileSync } from 'node:fs'
++import { existsSync, readFileSync } from 'node:fs'
++import { createRequire } from 'node:module'
+ import { join } from 'node:path'
+-import { preparePrimaryRuntime as preparePayload, smokePrimaryRuntime as smokePayload } from '../../../scripts/primary-runtime/prepare.ts'
++import lock from '../../../scripts/primary-runtime/lock.json' with { type: 'json' }
++import { preparePrimaryRuntime as preparePayload, primaryRuntimePayloadDigest, smokePrimaryRuntime as smokePayload } from '../../../scripts/primary-runtime/prepare.ts'
+ import { parsePrimaryRuntime, workspaceDependencyPaths } from '../../../packages/skill/tool-workspace-dependencies/src/index.ts'
+ import { resolveDesktopBuildTarget, resolveDesktopTargetBuildPaths } from './desktop-build-paths.mjs'
+ import { scrubWindowsSigningEnvironment } from './windows-sign.mjs'
+ 
++/** pnpm distribution the shared runtime builder copies into a native payload. */
++export function workspacePnpmVersion(): string {
++  const manifest = createRequire(new URL('../../../scripts/primary-runtime/prepare.ts', import.meta.url)).resolve('pnpm')
++  return (JSON.parse(readFileSync(manifest, 'utf8')) as { version: string }).version
++}
++
++/**
++ * Decide whether a prepared payload already matches the lock, so an ordinary launch can reuse it.
++ * Local fork: only the development launcher asks for this; packaging still rebuilds and re-verifies.
++ * @param root - Prepared primary-runtime directory.
++ * @param target - Selected Desktop target name.
++ * @returns True when the recorded identity equals the lock's and every interpreter entry is present.
++ */
++export function preparedPrimaryRuntimeIsCurrent(root: string, target: keyof typeof lock.targets): boolean {
++  try {
++    const manifest = parsePrimaryRuntime(JSON.parse(readFileSync(join(root, 'runtime.json'), 'utf8')))
++    const pnpm = workspacePnpmVersion()
++    if (manifest.platform !== process.platform || manifest.arch !== process.arch) return false
++    if (manifest.pnpm !== pnpm || manifest.payloadDigest !== primaryRuntimePayloadDigest(target, lock, pnpm)) return false
++    const entries = workspaceDependencyPaths(root, manifest)
++    return [entries.node, entries.pnpm, entries.python].every(entry => entry !== undefined && existsSync(entry))
++  } catch {
++    return false
++  }
++}
++
+ /**
+  * Prepare Desktop resources for its selected packaging target.
+- * @param options - Signed Windows packaging defers execution until its supervised signing stage.
++ * @param options - Signed Windows packaging defers execution until its supervised signing stage; the
++ * development launcher may reuse a payload whose identity still matches the lock.
+  * @returns Resolves after preparation and, unless deferred, native-target execution checks.
+  */
+-export async function preparePrimaryRuntime(options: { deferSmoke?: boolean } = {}): Promise<void> {
++export async function preparePrimaryRuntime(options: { deferSmoke?: boolean; reuse?: boolean } = {}): Promise<void> {
+   const paths = resolveDesktopTargetBuildPaths()
++  const target = resolveDesktopBuildTarget()
++  if (options.reuse && preparedPrimaryRuntimeIsCurrent(join(paths.runtime, 'primary-runtime'), target)) return
+   const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }
+-  await preparePayload({ target: resolveDesktopBuildTarget(), output: paths.runtime, cache: paths.downloads, version })
++  await preparePayload({ target, output: paths.runtime, cache: paths.downloads, version })
+   if (!options.deferSmoke) smokePrimaryRuntime(join(paths.runtime, 'primary-runtime'))
+ }
+ 
+diff --git a/apps/desktop/src/main.ts b/apps/desktop/src/main.ts
+index 8f9cd823a5..d503f52dac 100644
+--- a/apps/desktop/src/main.ts
++++ b/apps/desktop/src/main.ts
+@@ -268,6 +268,10 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
+     minWidth: 520,
+     minHeight: 600,
+     show,
++    // Local fork: Linux has no icon embedded in the executable, so every window names the product art.
++    // An unpackaged launch reads the designer original; a package ships it through extraResources.
++    ...(process.platform === 'linux' ? { icon: app.isPackaged
++      ? join(process.resourcesPath, 'icon.png') : join(app.getAppPath(), 'resources', 'icon.png') } : {}),
+     ...(process.platform === 'win32' && primary ? {
+       backgroundColor: chromeFallbackFill(),
+       titleBarStyle: 'hidden' as const,
+@@ -1208,7 +1212,10 @@ async function main(): Promise<void> {
+         click: () => { void showAbout().catch((error: unknown) => { console.error(error) }) } }
+       : { label: currentDesktopLocale().messages.aboutMenu, role: 'about' },
+     { type: 'separator' },
+-    { label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true) } },
++    // Local fork: an unpackaged launch has no update feed, so the command could only report a failure.
++    ...(app.isPackaged
++      ? [{ label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true) } }]
++      : []),
+     ...process.platform === 'darwin' || process.platform === 'win32'
+       ? [{ label: currentDesktopLocale().messages.cliCommandMenu, click: () => { void commandManager.show() } }] : [],
+     { type: 'separator' },
+@@ -1601,6 +1608,11 @@ async function main(): Promise<void> {
+   publishUpdate(updateState)
+ }
+ 
++// Local fork: an unpackaged Linux launch runs the generic Electron executable, and the window manager
++// would otherwise derive the window class from that name; name it after the product so desktop
++// launchers can match their windows.
++if (process.platform === 'linux') app.commandLine.appendSwitch('class', 'deepseek-harness')
++
+ const ownsDesktopInstance = claimDesktopSingleInstance(app, () => { focusPrimaryWindow() })
+ 
+ if (ownsDesktopInstance) void app.whenReady().then(main).catch(async (error: unknown) => {
+diff --git a/apps/desktop/tests/desktop-build-paths.spec.ts b/apps/desktop/tests/desktop-build-paths.spec.ts
+index f9891ebb9c..29cf6ce896 100644
+--- a/apps/desktop/tests/desktop-build-paths.spec.ts
++++ b/apps/desktop/tests/desktop-build-paths.spec.ts
+@@ -79,7 +79,8 @@ describe('desktop build paths', () => {
+     expect(desktopTargetPlatform('mac-arm64')).toEqual({ platform: 'darwin', arch: 'arm64' })
+     expect(desktopTargetPlatform('mac-x64')).toEqual({ platform: 'darwin', arch: 'x64' })
+     expect(desktopTargetPlatform('win-x64')).toEqual({ platform: 'win32', arch: 'x64' })
+-    expect(() => desktopTargetPlatform('linux-x64' as 'mac-x64')).toThrow(/unsupported target/u)
++    expect(desktopTargetPlatform('linux-x64' as 'mac-x64')).toEqual({ platform: 'linux', arch: 'x64' })
++    expect(() => desktopTargetPlatform('linux-arm64' as 'mac-x64')).toThrow(/unsupported target/u)
+   })
+ 
+   it('resolves environment overrides and rejects unsupported targets', () => {
+@@ -88,7 +89,11 @@ describe('desktop build paths', () => {
+       DSH_DESKTOP_TARGET_ARCH: 'x64',
+     }, 'darwin', 'arm64')).toBe('mac-x64')
+     expect(resolveDesktopBuildTarget({}, 'win32', 'x64')).toBe('win-x64')
+-    expect(() => resolveDesktopBuildTarget({}, 'linux', 'x64')).toThrow(/unsupported target/u)
+-    expect(() => desktopTargetBuildPaths('linux-x64' as 'mac-x64')).toThrow(/unsupported target/u)
++    expect(resolveDesktopBuildTarget({}, 'linux', 'x64')).toBe('linux-x64')
++    expect(desktopTargetBuildPaths('linux-x64' as 'mac-x64').runtime)
++      .toContain(join('targets', 'linux-x64', 'runtime'))
++    expect(developmentRuntimeDirectory({}, 'linux', 'x64'))
++      .toContain(join('targets', 'linux-x64', 'runtime', 'primary-runtime'))
++    expect(() => resolveDesktopBuildTarget({}, 'linux', 'arm64')).toThrow(/unsupported target/u)
+   })
+ })
+diff --git a/apps/desktop/tests/primary-runtime-preparation.spec.ts b/apps/desktop/tests/primary-runtime-preparation.spec.ts
+index ec9dda7edb..f7d07606af 100644
+--- a/apps/desktop/tests/primary-runtime-preparation.spec.ts
++++ b/apps/desktop/tests/primary-runtime-preparation.spec.ts
+@@ -1,10 +1,40 @@
+ /** Desktop carriers keep a complete interpreter payload even when SDK carriers choose Python-only. */
+ 
++import { mkdirSync, writeFileSync } from 'node:fs'
+ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+ import { tmpdir } from 'node:os'
+-import { join } from 'node:path'
++import { dirname, join } from 'node:path'
+ import { expect, it } from 'vitest'
+-import { smokePrimaryRuntime } from '../scripts/prepare-primary-runtime.ts'
++import lock from '../../../scripts/primary-runtime/lock.json' with { type: 'json' }
++import { primaryRuntimePayloadDigest } from '../../../scripts/primary-runtime/prepare.ts'
++import { workspaceDependencyPaths } from '../../../packages/skill/tool-workspace-dependencies/src/index.ts'
++import { preparedPrimaryRuntimeIsCurrent, smokePrimaryRuntime, workspacePnpmVersion } from '../scripts/prepare-primary-runtime.ts'
++
++it.skipIf(process.platform !== 'linux' || process.arch !== 'x64')('reuses a native payload only when its identity matches the lock', async () => {
++  const root = await mkdtemp(join(tmpdir(), 'desktop-primary-reuse-'))
++  const pnpm = workspacePnpmVersion()
++  const record = {
++    desktopVersion: '1.0.0', platform: 'linux', arch: 'x64', python: '3.12.14', node: '24.21.0', pnpm,
++    pythonPackages: { numpy: '2.3.5' }, payloadDigest: primaryRuntimePayloadDigest('linux-x64', lock, pnpm),
++  }
++  const publish = (value: object) => writeFileSync(join(root, 'runtime.json'), JSON.stringify(value))
++  try {
++    expect(preparedPrimaryRuntimeIsCurrent(root, 'linux-x64')).toBe(false)
++    publish(record)
++    expect(preparedPrimaryRuntimeIsCurrent(root, 'linux-x64')).toBe(false)
++    for (const entry of [workspaceDependencyPaths(root, record).node, workspaceDependencyPaths(root, record).pnpm,
++      workspaceDependencyPaths(root, record).python]) {
++      if (entry === undefined) throw new Error('Desktop payload entry is missing')
++      mkdirSync(dirname(entry), { recursive: true })
++      writeFileSync(entry, '')
++    }
++    expect(preparedPrimaryRuntimeIsCurrent(root, 'linux-x64')).toBe(true)
++    publish({ ...record, payloadDigest: '0'.repeat(64) })
++    expect(preparedPrimaryRuntimeIsCurrent(root, 'linux-x64')).toBe(false)
++    publish({ ...record, pnpm: '0.0.0' })
++    expect(preparedPrimaryRuntimeIsCurrent(root, 'linux-x64')).toBe(false)
++  } finally { await rm(root, { recursive: true, force: true }) }
++})
+ 
+ it('rejects a Python-only native Desktop payload before executing interpreters', async () => {
+   const root = await mkdtemp(join(tmpdir(), 'desktop-python-only-'))

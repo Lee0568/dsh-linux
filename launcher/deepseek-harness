@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# DeepSeek Harness 桌面版 — 从源码树启动上游自带的 Electron 壳（Linux 未打包模式）。
+# 覆盖源码位置：DSH_DESKTOP_SOURCE_DIR（其次 DSH_SOURCE_DIR）。
+set -euo pipefail
+
+REPO="${DSH_DESKTOP_SOURCE_DIR:-${DSH_SOURCE_DIR:-/home/lee/dsh/deepseek-harness}}"
+
+if [ ! -f "$REPO/apps/desktop/lib/main.js" ]; then
+  echo "deepseek-harness: 桌面壳尚未构建：$REPO" >&2
+  echo "deepseek-harness: 先在仓库里执行：pnpm --filter @deepseek-ai/dsh-desktop run build" >&2
+  exit 1
+fi
+
+# 从应用菜单启动时拿不到终端里的环境变量，这里补上 node / pnpm 所在目录。
+export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+# 在 WorkBuddy 这类 Electron 应用的终端里会继承该变量，使 Electron 退化成纯 Node 运行。
+unset ELECTRON_RUN_AS_NODE
+
+# 与官方安装包一致：数据放在 ~/.dsh，桌面版使用其中独立的 profiles/desktop。
+export DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
+export DSH_DESKTOP_USER_DATA_DIR="${DSH_DESKTOP_USER_DATA_DIR:-$HOME/.config/deepseek-harness}"
+export DSH_DESKTOP_OPEN_DEVTOOLS="${DSH_DESKTOP_OPEN_DEVTOOLS:-0}"
+
+state="${XDG_STATE_HOME:-$HOME/.local/state}/deepseek-harness"
+mkdir -p "$DSH_DESKTOP_USER_DATA_DIR" "$state"
+cd "$REPO"
+
+# 在终端里直接显示输出；从应用菜单启动时把输出写进日志文件。
+if [ -t 1 ]; then
+  exec pnpm --filter @deepseek-ai/dsh-desktop run start
+fi
+log="$state/launch.log"
+if [ -f "$log" ] && [ "$(stat -c %s "$log")" -gt 5242880 ]; then mv -f "$log" "$log.1"; fi
+exec >>"$log" 2>&1
+exec pnpm --filter @deepseek-ai/dsh-desktop run start

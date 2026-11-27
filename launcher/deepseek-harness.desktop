@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DeepSeek Harness
+GenericName=AI Agent Workspace
+GenericName[zh_CN]=AI 智能体工作区
+Comment=Run the DeepSeek Harness workspace as a desktop app
+Comment[zh_CN]=以桌面应用运行 DeepSeek Harness 工作区
+Exec=/home/lee/.local/bin/deepseek-harness
+Icon=deepseek-harness
+Terminal=false
+Categories=Development;
+Keywords=DeepSeek;Harness;dsh;AI;agent;
+Keywords[zh_CN]=DeepSeek;Harness;dsh;AI;智能体;
+StartupWMClass=deepseek-harness
+StartupNotify=true
+Actions=devtools;
+
+[Desktop Action devtools]
+Name=Launch with DevTools
+Name[zh_CN]=带开发者工具启动
+Exec=env DSH_DESKTOP_OPEN_DEVTOOLS=1 /home/lee/.local/bin/deepseek-harness
